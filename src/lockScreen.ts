@@ -1,3 +1,4 @@
+import { setIcon } from "obsidian";
 import type TouchIDLockPlugin from "./main";
 import { getBiometricPlatform, isBiometricPlatformSupported } from "./nativeAuth";
 
@@ -36,28 +37,28 @@ export class LockScreen {
 		const biometricsSupported = isBiometricPlatformSupported();
 		const securityKeys = this.securityKeysEnabled();
 
-		const overlay = createDiv({ cls: "fingerprint-lock-overlay" });
+		const overlay = createDiv({
+			cls: "fingerprint-lock-overlay",
+			attr: { role: "dialog", "aria-modal": "true", "aria-labelledby": "fingerprint-lock-title" },
+		});
 
 		const card = overlay.createDiv({ cls: "fingerprint-lock-card" });
-		card.createDiv({ cls: "fingerprint-lock-icon", text: "\u{1F512}" });
-		card.createDiv({ cls: "fingerprint-lock-title", text: "Vault locked" });
-
-		let initialStatus: string;
-		if (biometricsSupported) {
-			initialStatus = `Use ${this.methodName} to continue.`;
-		} else if (securityKeys) {
-			initialStatus = "Use your security key to continue.";
-		} else {
-			initialStatus = "Enter your password to continue.";
-		}
-		const status = card.createDiv({ cls: "fingerprint-lock-status", text: initialStatus });
+		const icon = card.createDiv({ cls: "fingerprint-lock-icon", attr: { "aria-hidden": "true" } });
+		setIcon(icon, "lock-keyhole");
+		card.createEl("h2", {
+			cls: "fingerprint-lock-title",
+			text: "Vault locked",
+			attr: { id: "fingerprint-lock-title" },
+		});
 
 		let biometricBtn: HTMLButtonElement | null = null;
 		if (biometricsSupported) {
 			biometricBtn = card.createEl("button", {
 				cls: "mod-cta fingerprint-lock-unlock-btn",
-				text: `Unlock with ${this.methodName}`,
 			});
+			const glyph = biometricBtn.createSpan({ attr: { "aria-hidden": "true" } });
+			setIcon(glyph, "fingerprint");
+			biometricBtn.createSpan({ text: `Unlock with ${this.methodName}` });
 			biometricBtn.addEventListener("click", () => void this.attemptBiometric());
 		}
 
@@ -77,6 +78,7 @@ export class LockScreen {
 				cls: "fingerprint-lock-password-input",
 				type: "password",
 				placeholder: "Password",
+				attr: { "aria-label": "Fallback password" },
 			});
 			const submitBtn = row.createEl("button", { text: "Unlock" });
 			const submit = () => {
@@ -91,6 +93,7 @@ export class LockScreen {
 			});
 		}
 
+		const status = card.createDiv({ cls: "fingerprint-lock-status", attr: { role: "status" } });
 		document.body.appendChild(overlay);
 		this.overlayEl = overlay;
 		this.statusEl = status;
@@ -104,14 +107,21 @@ export class LockScreen {
 		document.addEventListener("keyup", this.blockOutsideInput, true);
 		document.addEventListener("mousedown", this.blockOutsideInput, true);
 
-		if (biometricsSupported) {
-			void this.attemptBiometric();
-		}
+		// Restoring keyboard focus is safe on return. Only the unlock button starts authentication.
+		window.addEventListener("focus", this.focusUnlockControl);
+		this.focusUnlockControl();
 	}
+
+	private focusUnlockControl = (): void => {
+		if (!document.hasFocus() || !this.overlayEl || this.overlayEl.contains(document.activeElement)) return;
+		const first = this.biometricButtonEl ?? this.securityKeyButtonEl ?? this.passwordInputEl;
+		first?.focus({ preventScroll: true });
+	};
 
 	hide(): void {
 		if (!this.overlayEl) return;
 		this.busy = false;
+		window.removeEventListener("focus", this.focusUnlockControl);
 		document.removeEventListener("keydown", this.blockOutsideInput, true);
 		document.removeEventListener("keyup", this.blockOutsideInput, true);
 		document.removeEventListener("mousedown", this.blockOutsideInput, true);
@@ -126,7 +136,15 @@ export class LockScreen {
 	private blockOutsideInput = (evt: Event): void => {
 		if (!this.overlayEl) return;
 		const target = evt.target as Node | null;
-		if (target && this.overlayEl.contains(target)) return;
+		if (target && this.overlayEl.contains(target)) {
+			if (evt.type !== "keydown" || (evt as KeyboardEvent).key !== "Tab") return;
+			const controls = this.overlayEl.querySelectorAll<HTMLElement>("button, input");
+			const first = controls[0];
+			const last = controls[controls.length - 1];
+			const backwards = (evt as KeyboardEvent).shiftKey;
+			if (target !== (backwards ? first : last)) return;
+			(backwards ? last : first)?.focus();
+		}
 		evt.stopImmediatePropagation();
 		evt.preventDefault();
 	};
@@ -137,17 +155,12 @@ export class LockScreen {
 		this.statusEl.toggleClass("fingerprint-lock-status-error", isError);
 	}
 
-	private setBusy(busy: boolean, waitingText?: string): void {
+	private setBusy(busy: boolean): void {
 		this.busy = busy;
-		if (this.biometricButtonEl) {
-			this.biometricButtonEl.disabled = busy;
-			this.biometricButtonEl.setText(
-				busy && waitingText ? waitingText : `Unlock with ${this.methodName}`
-			);
-		}
-		if (this.securityKeyButtonEl) {
-			this.securityKeyButtonEl.disabled = busy;
-		}
+		// Keep keyboard focus on the action during the system prompt and on retry.
+		this.overlayEl?.querySelectorAll("button").forEach((button) => {
+			button.setAttribute("aria-disabled", String(busy));
+		});
 	}
 
 	private notInstalledMessage(): string {
@@ -171,8 +184,8 @@ export class LockScreen {
 	}
 
 	private async attemptBiometric(): Promise<void> {
-		if (this.busy) return;
-		this.setBusy(true, `Waiting for ${this.methodName}…`);
+		if (this.busy || !document.hasFocus()) return;
+		this.setBusy(true);
 		this.setStatus(`Waiting for ${this.methodName}…`);
 
 		const result = await this.plugin.runBiometricAuth();

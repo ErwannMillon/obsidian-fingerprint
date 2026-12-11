@@ -14,48 +14,70 @@
 	-webkit-app-region: no-drag;
 	display: flex;
 	flex-direction: column;
-	align-items: center;
-	gap: 0.75em;
-	padding: 2.5em 3em;
-	border-radius: var(--radius-l, 12px);
-	background: var(--background-secondary);
-	box-shadow: var(--shadow-l, 0 8px 30px rgba(0, 0, 0, 0.25));
-	min-width: 280px;
-	max-width: 420px;
+	align-items: stretch;
+	gap: var(--size-4-3);
+	box-sizing: border-box;
+	width: min(340px, calc(100% - 2rem));
+	padding: var(--size-4-8);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-l);
+	background: var(--background-primary);
+	box-shadow: var(--shadow-s);
 	text-align: center;
 }
 
 .fingerprint-lock-icon {
-	font-size: 2.5em;
-	line-height: 1;
-	margin-bottom: 0.1em;
+	display: grid;
+	place-items: center;
+	align-self: center;
+	width: 44px;
+	height: 44px;
+	border-radius: 50%;
+	background: var(--background-secondary);
+	color: var(--text-muted);
 }
 
-.fingerprint-lock-title {
-	font-size: 1.3em;
-	font-weight: 600;
+.fingerprint-lock-card .fingerprint-lock-title {
+	margin: 0 0 var(--size-4-2);
+	font-size: var(--font-ui-large);
+	font-weight: var(--font-semibold);
 	color: var(--text-normal);
 }
 
 .fingerprint-lock-status {
-	font-size: 0.9em;
+	font-size: var(--font-ui-small);
 	color: var(--text-muted);
-	min-height: 1.4em;
+	overflow-wrap: anywhere;
+}
+
+.fingerprint-lock-status:empty {
+	position: absolute;
 }
 
 .fingerprint-lock-status-error {
-	color: var(--text-error, #e06c75);
+	color: var(--text-error);
 }
 
 .fingerprint-lock-unlock-btn {
-	margin-top: 0.25em;
-	min-width: 220px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: var(--size-4-2);
+	min-height: 38px;
+}
+
+.fingerprint-lock-unlock-btn .svg-icon {
+	display: block;
+}
+
+.fingerprint-lock-card button[aria-disabled="true"] {
+	opacity: 0.65;
 }
 
 .fingerprint-lock-password-row {
 	display: flex;
-	gap: 0.5em;
-	margin-top: 0.5em;
+	align-items: center;
+	gap: var(--size-4-2);
 }
 
 .fingerprint-lock-password-input {
