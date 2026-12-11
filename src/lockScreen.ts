@@ -2,6 +2,9 @@ import { setIcon } from "obsidian";
 import type TouchIDLockPlugin from "./main";
 import { getBiometricPlatform, isBiometricPlatformSupported } from "./nativeAuth";
 
+// Allow a quick pass through this window during an app switch to settle.
+const RETURN_PROMPT_DELAY_MS = 200;
+
 export class LockScreen {
 	private readonly plugin: TouchIDLockPlugin;
 	private overlayEl: HTMLElement | null = null;
@@ -10,6 +13,9 @@ export class LockScreen {
 	private biometricButtonEl: HTMLButtonElement | null = null;
 	private securityKeyButtonEl: HTMLButtonElement | null = null;
 	private busy = false;
+	private promptOnReturn = false;
+	private returnTimer: number | null = null;
+	private refocusedWhileBusy = false;
 
 	constructor(plugin: TouchIDLockPlugin) {
 		this.plugin = plugin;
@@ -107,9 +113,40 @@ export class LockScreen {
 		document.addEventListener("keyup", this.blockOutsideInput, true);
 		document.addEventListener("mousedown", this.blockOutsideInput, true);
 
-		// Restoring keyboard focus is safe on return. Only the unlock button starts authentication.
-		window.addEventListener("focus", this.focusUnlockControl);
+		this.promptOnReturn = !document.hasFocus();
+		window.addEventListener("blur", this.onWindowBlur);
+		window.addEventListener("focus", this.onWindowFocus);
 		this.focusUnlockControl();
+	}
+
+	private onWindowBlur = (): void => {
+		this.cancelReturnTimer();
+		// The native sheet can take keyboard focus. Its dismissal is not a new visit.
+		if (!this.busy) this.promptOnReturn = true;
+	};
+
+	private onWindowFocus = (): void => {
+		this.focusUnlockControl();
+		if (this.busy) {
+			this.refocusedWhileBusy = true;
+			return;
+		}
+		this.scheduleReturnPrompt();
+	};
+
+	private scheduleReturnPrompt(): void {
+		if (!this.promptOnReturn || this.returnTimer !== null || getBiometricPlatform() !== "touchid") return;
+		this.returnTimer = window.setTimeout(() => {
+			this.returnTimer = null;
+			if (this.overlayEl && !document.hidden && document.hasFocus() && this.plugin.isForegroundTouchIdReady) {
+				void this.attemptBiometric(true);
+			}
+		}, RETURN_PROMPT_DELAY_MS);
+	}
+
+	private cancelReturnTimer(): void {
+		if (this.returnTimer !== null) window.clearTimeout(this.returnTimer);
+		this.returnTimer = null;
 	}
 
 	private focusUnlockControl = (): void => {
@@ -121,7 +158,9 @@ export class LockScreen {
 	hide(): void {
 		if (!this.overlayEl) return;
 		this.busy = false;
-		window.removeEventListener("focus", this.focusUnlockControl);
+		this.cancelReturnTimer();
+		window.removeEventListener("focus", this.onWindowFocus);
+		window.removeEventListener("blur", this.onWindowBlur);
 		document.removeEventListener("keydown", this.blockOutsideInput, true);
 		document.removeEventListener("keyup", this.blockOutsideInput, true);
 		document.removeEventListener("mousedown", this.blockOutsideInput, true);
@@ -157,6 +196,11 @@ export class LockScreen {
 
 	private setBusy(busy: boolean): void {
 		this.busy = busy;
+		if (busy) {
+			this.cancelReturnTimer();
+			this.promptOnReturn = false;
+			this.refocusedWhileBusy = false;
+		}
 		// Keep keyboard focus on the action during the system prompt and on retry.
 		this.overlayEl?.querySelectorAll("button").forEach((button) => {
 			button.setAttribute("aria-disabled", String(busy));
@@ -183,18 +227,23 @@ export class LockScreen {
 		);
 	}
 
-	private async attemptBiometric(): Promise<void> {
-		if (this.busy || !document.hasFocus()) return;
+	private async attemptBiometric(foregroundOnly = this.plugin.isForegroundTouchIdReady): Promise<void> {
+		const overlay = this.overlayEl;
+		if (!overlay || this.busy || document.hidden || !document.hasFocus()) return;
 		this.setBusy(true);
 		this.setStatus(`Waiting for ${this.methodName}…`);
 
-		const result = await this.plugin.runBiometricAuth();
+		const result = await this.plugin.runBiometricAuth(foregroundOnly);
+		if (this.overlayEl !== overlay) return;
 		this.setBusy(false);
 
-		// The vault may have been unlocked another way (e.g. password) while we waited.
-		if (!this.overlayEl) return;
-
 		switch (result.status) {
+			case "backgrounded":
+				this.setStatus("");
+				this.promptOnReturn = true;
+				// A fast switch back can beat delivery of the helper's cancellation result.
+				if (this.refocusedWhileBusy && document.hasFocus()) this.scheduleReturnPrompt();
+				return;
 			case "success":
 				this.plugin.unlock();
 				return;

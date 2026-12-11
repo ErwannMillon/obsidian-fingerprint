@@ -16,6 +16,7 @@ import {
 	getNativeHelperPath,
 	isBiometricPlatformSupported,
 	isNativeHelperInstalled,
+	isForegroundTouchIdReady,
 	runBiometricAuth,
 	type BiometricResult,
 	type HelperSetupResult,
@@ -169,6 +170,10 @@ export default class TouchIDLockPlugin extends Plugin {
 		return isNativeHelperInstalled(this.nativeHelperPath);
 	}
 
+	get isForegroundTouchIdReady(): boolean {
+		return isForegroundTouchIdReady(this.nativeHelperPath);
+	}
+
 	onunload(): void {
 		if (this.blurTimeoutId !== null) window.clearTimeout(this.blurTimeoutId);
 		if (this.idleIntervalId !== null) window.clearInterval(this.idleIntervalId);
@@ -242,7 +247,7 @@ export default class TouchIDLockPlugin extends Plugin {
 		return this.locked;
 	}
 
-	async runBiometricAuth(): Promise<BiometricResult> {
+	async runBiometricAuth(foregroundOnly = false): Promise<BiometricResult> {
 		if (!isBiometricPlatformSupported()) {
 			return {
 				status: "unavailable",
@@ -254,7 +259,7 @@ export default class TouchIDLockPlugin extends Plugin {
 		if (!this.nativeHelperPath) {
 			return { status: "not-installed" };
 		}
-		return runBiometricAuth(this.nativeHelperPath, this.settings.touchIdReason);
+		return runBiometricAuth(this.nativeHelperPath, this.settings.touchIdReason, foregroundOnly);
 	}
 
 	async runSecurityKeyAuth(): Promise<SecurityKeyResult> {

@@ -1,4 +1,5 @@
 import { execFile, type ExecFileException } from "child_process";
+import { createHash } from "crypto";
 import { FileSystemAdapter, type Vault } from "obsidian";
 import * as fs from "fs";
 import * as path from "path";
@@ -7,6 +8,7 @@ import windowsHelloSource from "../native/WindowsHelloAuth.ps1";
 
 export type BiometricResult =
 	| { status: "success" }
+	| { status: "backgrounded" }
 	| { status: "failed"; message: string }
 	| { status: "unavailable"; message: string }
 	| { status: "not-installed" };
@@ -47,6 +49,18 @@ export function getBiometricMethodName(): string {
 		default:
 			return "Biometrics";
 	}
+}
+
+// Older binaries silently ignore unknown arguments. Only a helper built from
+// the bundled foreground-aware source may receive automatic unlock requests.
+const touchIdBuild = createHash("sha256").update(touchIdSource).digest("hex").slice(0, 16);
+
+function foregroundHelperPath(helperPath: string): string {
+	return path.join(path.dirname(helperPath), `.touchid-${process.arch}-${touchIdBuild}`, path.basename(helperPath));
+}
+
+export function isForegroundTouchIdReady(helperPath: string | null): boolean {
+	return getBiometricPlatform() === "touchid" && helperPath !== null && fs.existsSync(foregroundHelperPath(helperPath));
 }
 
 const AUTH_TIMEOUT_MS = 60_000;
@@ -96,6 +110,9 @@ function parseHelperOutput(
 
 	// The helpers report structured results on stdout even when exiting non-zero,
 	// so check for the protocol markers before treating an error as fatal.
+	if (out === "BACKGROUNDED") {
+		return { status: "backgrounded" };
+	}
 	if (out.startsWith(UNAVAILABLE_PREFIX)) {
 		return { status: "unavailable", message: out.slice(UNAVAILABLE_PREFIX.length).trim() };
 	}
@@ -119,7 +136,7 @@ function parseHelperOutput(
 	return { status: "failed", message: out || `Unexpected response from the ${methodName} helper.` };
 }
 
-export function runBiometricAuth(helperPath: string, reason: string): Promise<BiometricResult> {
+export function runBiometricAuth(helperPath: string, reason: string, foregroundOnly = false): Promise<BiometricResult> {
 	const platform = getBiometricPlatform();
 	const methodName = getBiometricMethodName();
 
@@ -152,8 +169,11 @@ export function runBiometricAuth(helperPath: string, reason: string): Promise<Bi
 			reason,
 		];
 	} else {
-		command = helperPath;
-		args = ["--reason", reason];
+		if (foregroundOnly && !isForegroundTouchIdReady(helperPath)) {
+			return Promise.resolve({ status: "not-installed" });
+		}
+		command = foregroundOnly ? foregroundHelperPath(helperPath) : helperPath;
+		args = foregroundOnly ? ["--foreground-only", "--reason", reason] : ["--reason", reason];
 	}
 
 	return new Promise((resolve) => {
@@ -251,7 +271,7 @@ export async function ensureNativeHelper(
 			: { status: "failed", message: "The Windows Hello helper script could not be created." };
 	}
 
-	if (!options.force && fs.existsSync(helperPath)) {
+	if (!options.force && fs.existsSync(helperPath) && isForegroundTouchIdReady(helperPath)) {
 		return { status: "ready" };
 	}
 	return compileTouchIdHelper(nativeDir, helperPath);
@@ -269,40 +289,52 @@ async function compileTouchIdHelper(nativeDir: string, helperPath: string): Prom
 		};
 	}
 
-	const compile = await execFileAsync(
-		"swiftc",
-		["-O", "TouchIDAuth.swift", "-o", path.basename(helperPath)],
-		{ cwd: nativeDir, timeout: BUILD_TIMEOUT_MS }
-	);
-	if (compile.error) {
-		return {
-			status: "failed",
-			message: `Compiling the Touch ID helper failed: ${compile.stderr.trim() || errorMessage(compile.error)}`,
-		};
-	}
-
-	// LocalAuthentication refuses to show the prompt for an unsigned binary.
-	const sign = await execFileAsync(
-		"codesign",
-		["--force", "--identifier", "Obsidian", "--sign", "-", path.basename(helperPath)],
-		{ cwd: nativeDir, timeout: BUILD_TIMEOUT_MS }
-	);
-	if (sign.error) {
-		return {
-			status: "failed",
-			message: `Signing the Touch ID helper failed: ${sign.stderr.trim() || errorMessage(sign.error)}`,
-		};
-	}
-
+	let buildDir: string | undefined;
 	try {
-		fs.chmodSync(helperPath, 0o755);
-	} catch (err) {
-		return { status: "failed", message: `Couldn't make the helper executable: ${errorMessage(err)}` };
-	}
+		buildDir = fs.mkdtempSync(path.join(nativeDir, ".touchid-build-"));
+		const executable = path.basename(helperPath);
+		const stagedHelper = path.join(buildDir, executable);
+		fs.writeFileSync(path.join(buildDir, "TouchIDAuth.swift"), touchIdSource);
+		const compile = await execFileAsync("swiftc", ["-O", "TouchIDAuth.swift", "-o", executable], {
+			cwd: buildDir, timeout: BUILD_TIMEOUT_MS,
+		});
+		if (compile.error) {
+			return {
+				status: "failed",
+				message: `Compiling the Touch ID helper failed: ${compile.stderr.trim() || errorMessage(compile.error)}`,
+			};
+		}
 
-	return fs.existsSync(helperPath)
-		? { status: "ready" }
-		: { status: "failed", message: "The Touch ID helper binary wasn't produced." };
+		const sign = await execFileAsync("codesign", ["--force", "--identifier", "Obsidian", "--sign", "-", executable], {
+			cwd: buildDir, timeout: BUILD_TIMEOUT_MS,
+		});
+		if (sign.error) {
+			return {
+				status: "failed",
+				message: `Signing the Touch ID helper failed: ${sign.stderr.trim() || errorMessage(sign.error)}`,
+			};
+		}
+
+		// Publish complete, signed binaries by rename. A failed build leaves the
+		// existing manual helper usable and the next launch retries the upgrade.
+		const foregroundHelper = foregroundHelperPath(helperPath);
+		fs.mkdirSync(path.dirname(foregroundHelper), { recursive: true });
+		fs.chmodSync(stagedHelper, 0o755);
+		const manualHelper = path.join(buildDir, "manual");
+		fs.copyFileSync(stagedHelper, manualHelper);
+		fs.renameSync(manualHelper, helperPath);
+		fs.renameSync(stagedHelper, foregroundHelper);
+		return { status: "ready" };
+	} catch (err) {
+		return { status: "failed", message: `Couldn't install the Touch ID helper: ${errorMessage(err)}` };
+	} finally {
+		if (buildDir) {
+			// Cleanup must not turn a completed setup into a rejected startup.
+			fs.rm(buildDir, { recursive: true, force: true }, (err) => {
+				if (err) console.warn("Fingerprint Lock: cleaning up the helper build directory failed.", err);
+			});
+		}
+	}
 }
 
 function errorMessage(err: unknown): string {

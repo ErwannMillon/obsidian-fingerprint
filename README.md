@@ -135,9 +135,10 @@ Open **Settings → Fingerprint Lock**:
 - **Per-note lock** — cover individual notes behind the same unlock prompt
   (see below).
 
-The vault locks quietly when you switch apps. When you return, choose
-**Unlock with Touch ID** or **Unlock with Windows Hello** on the lock screen
-to open the system prompt. You can also activate the button with the keyboard.
+On macOS, switching back to the locked vault window opens Touch ID automatically.
+Switching to another app dismisses a pending vault prompt. If you cancel while
+staying in the vault, choose **Unlock with Touch ID** to retry. On Windows,
+choose **Unlock with Windows Hello** on the lock screen.
 
 Once a password fallback is set, use the ribbon lock icon or the command
 palette ("Lock vault now") to test the full flow.

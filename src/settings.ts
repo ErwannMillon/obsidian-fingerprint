@@ -319,7 +319,7 @@ export class TouchIDLockSettingTab extends PluginSettingTab {
 					);
 				} else if (result.status === "unavailable") {
 					new Notice(`${method} unavailable: ${result.message}`, 8000);
-				} else {
+				} else if (result.status === "failed") {
 					new Notice(`${method} failed: ${result.message}`, 8000);
 				}
 			})

@@ -155,6 +155,10 @@ export class NoteGuard {
 			this.unlockNote(file);
 			return;
 		}
+		if (result.status === "backgrounded") {
+			status.setText("");
+			return;
+		}
 		status.setText(
 			result.status === "not-installed"
 				? `The ${method} helper isn't installed. Rebuild it in this plugin's settings.`
