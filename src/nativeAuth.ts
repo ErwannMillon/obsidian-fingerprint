@@ -136,7 +136,13 @@ function parseHelperOutput(
 	return { status: "failed", message: out || `Unexpected response from the ${methodName} helper.` };
 }
 
-export function runBiometricAuth(helperPath: string, reason: string, foregroundOnly = false): Promise<BiometricResult> {
+export function runBiometricAuth(
+	helperPath: string,
+	reason: string,
+	foregroundOnly = false,
+	signal?: AbortSignal
+): Promise<BiometricResult> {
+	if (signal?.aborted) return Promise.resolve({ status: "backgrounded" });
 	const platform = getBiometricPlatform();
 	const methodName = getBiometricMethodName();
 
@@ -177,8 +183,9 @@ export function runBiometricAuth(helperPath: string, reason: string, foregroundO
 	}
 
 	return new Promise((resolve) => {
-		execFile(command, args, { timeout: AUTH_TIMEOUT_MS, windowsHide: true }, (error, stdout, stderr) => {
-			resolve(parseHelperOutput(error, stdout ?? "", stderr ?? "", methodName));
+		execFile(command, args, { timeout: AUTH_TIMEOUT_MS, windowsHide: true, signal }, (error, stdout, stderr) => {
+			if (signal?.aborted) resolve({ status: "backgrounded" });
+			else resolve(parseHelperOutput(error, stdout ?? "", stderr ?? "", methodName));
 		});
 	});
 }

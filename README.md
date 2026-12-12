@@ -135,8 +135,8 @@ Open **Settings → Fingerprint Lock**:
 - **Per-note lock** — cover individual notes behind the same unlock prompt
   (see below).
 
-On macOS, switching back to the locked vault window opens Touch ID automatically.
-Switching to another app dismisses a pending vault prompt. If you cancel while
+On macOS, opening a locked vault or switching back to its window opens Touch ID
+automatically. Switching to another vault window or app dismisses a pending vault prompt. If you cancel while
 staying in the vault, choose **Unlock with Touch ID** to retry. On Windows,
 choose **Unlock with Windows Hello** on the lock screen.
 

@@ -26,6 +26,22 @@ import { authenticateSecurityKey, type SecurityKeyResult } from "./webauthn";
 const IDLE_CHECK_INTERVAL_MS = 5_000;
 const ACTIVITY_EVENTS: Array<keyof DocumentEventMap> = ["mousemove", "mousedown", "keydown", "scroll", "wheel"];
 
+interface VaultBrowserWindow {
+	id: number;
+	isFocused(): boolean;
+	on(event: "blur", callback: () => void): void;
+	removeListener(event: "blur", callback: () => void): void;
+}
+
+type BrowserFocusListener = (event: unknown, focused: VaultBrowserWindow) => void;
+interface ObsidianRemote {
+	getCurrentWindow(): VaultBrowserWindow;
+	app: {
+		on(event: "browser-window-focus", callback: BrowserFocusListener): void;
+		removeListener(event: "browser-window-focus", callback: BrowserFocusListener): void;
+	};
+}
+
 export default class TouchIDLockPlugin extends Plugin {
 	settings: TouchIDLockSettings = DEFAULT_SETTINGS;
 
@@ -37,7 +53,9 @@ export default class TouchIDLockPlugin extends Plugin {
 	helperSetupError: string | null = null;
 	private locked = false;
 
+	private browserWindow: VaultBrowserWindow | null = null;
 	private blurTimeoutId: number | null = null;
+	private blurDeadline: number | null = null;
 	private idleIntervalId: number | null = null;
 	private lastActivityAt = Date.now();
 	private firstRun = false;
@@ -81,7 +99,17 @@ export default class TouchIDLockPlugin extends Plugin {
 		this.registerEvent(this.app.metadataCache.on("changed", refreshGuard));
 
 		this.registerDomEvent(window, "blur", () => this.onWindowBlur());
-		this.registerDomEvent(window, "focus", () => this.onWindowFocus());
+		this.registerDomEvent(window, "focus", () => {
+			// A delayed renderer focus can arrive after another vault has taken over.
+			if (this.isVaultWindowFocused) this.onWindowFocus();
+			else this.lockScreen.onWindowFocus();
+		});
+		this.registerDomEvent(document, "visibilitychange", () => {
+			if (document.hidden) this.onWindowBlur();
+			else if (this.isVaultWindowFocused) this.onWindowFocus();
+			else this.lockScreen.onWindowFocus(); // The renderer can become visible before it receives focus.
+		});
+		this.watchBrowserWindow();
 
 		for (const eventName of ACTIVITY_EVENTS) {
 			this.registerDomEvent(document, eventName, () => {
@@ -191,13 +219,17 @@ export default class TouchIDLockPlugin extends Plugin {
 		await this.saveData(this.settings);
 	}
 
-	lock(): void {
-		if (this.locked) return;
+	lock(promptWhenFocused = false): void {
+		if (this.locked) {
+			// Setup may have finished after a background blur lock.
+			if (promptWhenFocused && this.isVaultWindowFocused) this.lockScreen.onWindowFocus();
+			return;
+		}
 		this.locked = true;
 		// Re-lock individual notes alongside the vault, so unlocking the vault
 		// doesn't silently hand back notes that were opened earlier.
 		this.noteGuard.lockAll();
-		this.lockScreen.show();
+		this.lockScreen.show(promptWhenFocused);
 	}
 
 	/**
@@ -215,7 +247,7 @@ export default class TouchIDLockPlugin extends Plugin {
 			);
 			return;
 		}
-		this.lock();
+		this.lock(true);
 	}
 
 	private hasUsableUnlockMethod(): boolean {
@@ -247,7 +279,7 @@ export default class TouchIDLockPlugin extends Plugin {
 		return this.locked;
 	}
 
-	async runBiometricAuth(foregroundOnly = false): Promise<BiometricResult> {
+	async runBiometricAuth(foregroundOnly = false, signal?: AbortSignal): Promise<BiometricResult> {
 		if (!isBiometricPlatformSupported()) {
 			return {
 				status: "unavailable",
@@ -259,7 +291,7 @@ export default class TouchIDLockPlugin extends Plugin {
 		if (!this.nativeHelperPath) {
 			return { status: "not-installed" };
 		}
-		return runBiometricAuth(this.nativeHelperPath, this.settings.touchIdReason, foregroundOnly);
+		return runBiometricAuth(this.nativeHelperPath, this.settings.touchIdReason, foregroundOnly, signal);
 	}
 
 	async runSecurityKeyAuth(): Promise<SecurityKeyResult> {
@@ -271,6 +303,7 @@ export default class TouchIDLockPlugin extends Plugin {
 	}
 
 	resetBlurWatcher(): void {
+		this.blurDeadline = null;
 		if (this.blurTimeoutId !== null) {
 			window.clearTimeout(this.blurTimeoutId);
 			this.blurTimeoutId = null;
@@ -294,17 +327,58 @@ export default class TouchIDLockPlugin extends Plugin {
 		}, IDLE_CHECK_INTERVAL_MS);
 	}
 
-	private onWindowBlur(): void {
-		if (!this.settings.lockOnBlur || this.locked) return;
-		this.resetBlurWatcher();
+	get isVaultWindowFocused(): boolean {
+		try {
+			return this.browserWindow?.isFocused() ?? document.hasFocus();
+		} catch {
+			return document.hasFocus();
+		}
+	}
+
+	private watchBrowserWindow(): void {
+		// The native authentication sheet is not an Electron BrowserWindow.
+		// Use the DOM listeners alone on hosts without the optional remote bridge.
+		try {
+			const remote = require("@electron/remote") as ObsidianRemote;
+			const owner = remote.getCurrentWindow();
+			const ownerId = owner.id;
+			const onBlur = () => this.onWindowBlur();
+			const onFocus: BrowserFocusListener = (_event, focused) => {
+				if (focused.id === ownerId) this.onWindowFocus();
+				else this.onWindowBlur(true);
+			};
+			remote.app.on("browser-window-focus", onFocus);
+			this.register(() => remote.app.removeListener("browser-window-focus", onFocus));
+			owner.on("blur", onBlur);
+			this.browserWindow = owner;
+			this.register(() => {
+				this.browserWindow = null;
+				owner.removeListener("blur", onBlur);
+			});
+		} catch {
+			this.browserWindow = null;
+		}
+	}
+
+	private onWindowBlur(otherBrowserWindowFocused = false): void {
+		if (this.locked) {
+			this.lockScreen.onWindowBlur(otherBrowserWindowFocused);
+			return;
+		}
+		if (!this.settings.lockOnBlur || this.blurDeadline !== null) return;
 		const delayMs = Math.max(0, this.settings.lockOnBlurDelaySeconds * 1000);
+		this.blurDeadline = Date.now() + delayMs;
 		this.blurTimeoutId = window.setTimeout(() => {
-			this.blurTimeoutId = null;
-			this.lock();
+			this.resetBlurWatcher();
+			this.lock(true);
 		}, delayMs);
 	}
 
 	private onWindowFocus(): void {
+		const due = this.blurDeadline !== null && Date.now() >= this.blurDeadline;
 		this.resetBlurWatcher();
+		// Background renderers can resume after their timer was due.
+		if (due && this.settings.lockOnBlur && !this.locked) this.lock(true);
+		if (this.locked) this.lockScreen.onWindowFocus();
 	}
 }
