@@ -2,6 +2,7 @@ import { execFile, type ExecFileException } from "child_process";
 import { createHash } from "crypto";
 import { FileSystemAdapter, type Vault } from "obsidian";
 import * as fs from "fs";
+import { homedir } from "os";
 import * as path from "path";
 import touchIdSource from "../native/TouchIDAuth.swift";
 import windowsHelloSource from "../native/WindowsHelloAuth.ps1";
@@ -9,7 +10,7 @@ import windowsHelloSource from "../native/WindowsHelloAuth.ps1";
 export type BiometricResult =
 	| { status: "success" }
 	| { status: "backgrounded" }
-	| { status: "failed"; message: string }
+	| { status: "failed"; message: string; repairable?: boolean }
 	| { status: "unavailable"; message: string }
 	| { status: "not-installed" };
 
@@ -51,59 +52,43 @@ export function getBiometricMethodName(): string {
 	}
 }
 
-// Older binaries silently ignore unknown arguments. Only a helper built from
-// the bundled foreground-aware source may receive automatic unlock requests.
+// Keep executable code local even when the vault is synced or evicted by iCloud.
+// A source or architecture change gets a fresh, independently signed build.
 const touchIdBuild = createHash("sha256").update(touchIdSource).digest("hex").slice(0, 16);
-
-function foregroundHelperPath(helperPath: string): string {
-	return path.join(path.dirname(helperPath), `.touchid-${process.arch}-${touchIdBuild}`, path.basename(helperPath));
-}
-
-export function isForegroundTouchIdReady(helperPath: string | null): boolean {
-	return getBiometricPlatform() === "touchid" && helperPath !== null && fs.existsSync(foregroundHelperPath(helperPath));
-}
 
 const AUTH_TIMEOUT_MS = 60_000;
 const SUCCESS_MARKER = "SUCCESS";
 const FAILURE_PREFIX = "FAILURE:";
 const UNAVAILABLE_PREFIX = "UNAVAILABLE:";
 
-/**
- * Resolves the absolute path to this platform's helper inside the plugin's
- * `native/` folder. Returns null if the vault isn't backed by the local
- * filesystem (e.g. mobile) or the platform has no biometric helper.
- */
-export function getNativeHelperPath(vault: Vault, pluginDir: string): string | null {
+export function getNativeDir(vault: Vault, pluginDir: string): string | null {
 	const adapter = vault.adapter;
-	if (!(adapter instanceof FileSystemAdapter)) {
-		return null;
+	if (!(adapter instanceof FileSystemAdapter)) return null;
+	if (getBiometricPlatform() === "touchid") {
+		return path.join(
+			homedir(), "Library", "Application Support", "obsidian", "fingerprint-lock",
+			`${process.arch}-${touchIdBuild}`
+		);
 	}
-	const pluginAbsolutePath = adapter.getFullPath(pluginDir);
+	return path.join(adapter.getFullPath(pluginDir), "native");
+}
+
+export function getNativeHelperPath(nativeDir: string | null): string | null {
+	if (!nativeDir) return null;
 	switch (getBiometricPlatform()) {
 		case "touchid":
-			// The helper binary is named "Obsidian" because macOS shows the
-			// requesting process's name in the Touch ID dialog.
-			return path.join(pluginAbsolutePath, "native", "Obsidian");
+			// macOS displays the requesting executable's name in the Touch ID dialog.
+			return path.join(nativeDir, "Obsidian");
 		case "windows-hello":
-			return path.join(pluginAbsolutePath, "native", "WindowsHelloAuth.ps1");
+			return path.join(nativeDir, "WindowsHelloAuth.ps1");
 		default:
 			return null;
 	}
 }
 
-/** Whether the platform helper actually exists on disk (e.g. build.sh has been run on macOS). */
-export function isNativeHelperInstalled(helperPath: string | null): boolean {
-	return helperPath !== null && fs.existsSync(helperPath);
-}
-
-function isErrnoException(err: unknown): err is ExecFileException & { code?: string; killed?: boolean } {
-	return typeof err === "object" && err !== null;
-}
-
 function parseHelperOutput(
 	error: ExecFileException | null,
 	stdout: string,
-	stderr: string,
 	methodName: string
 ): BiometricResult {
 	const out = stdout.trim();
@@ -123,17 +108,14 @@ function parseHelperOutput(
 		return { status: "success" };
 	}
 
-	if (error) {
-		if (isErrnoException(error) && error.code === "ENOENT") {
-			return { status: "not-installed" };
-		}
-		if (isErrnoException(error) && error.killed) {
-			return { status: "failed", message: `${methodName} request timed out.` };
-		}
-		return { status: "failed", message: stderr.trim() || error.message };
-	}
+	if (error?.code === "ENOENT") return { status: "not-installed" };
+	if (error?.killed) return { status: "failed", message: "The request timed out. Please try again." };
 
-	return { status: "failed", message: out || `Unexpected response from the ${methodName} helper.` };
+	// Child process error messages include the command, vault path and prompt text.
+	// A signal before any helper response can indicate a rejected executable.
+	console.warn("Fingerprint Lock: helper exited unexpectedly", error?.code, error?.signal);
+	const repairable = error?.signal === "SIGKILL" || error?.code === "EACCES" || error?.code === "ENOEXEC";
+	return { status: "failed", message: `Couldn't start ${methodName}. Please try again.`, repairable };
 }
 
 export function runBiometricAuth(
@@ -175,74 +157,43 @@ export function runBiometricAuth(
 			reason,
 		];
 	} else {
-		if (foregroundOnly && !isForegroundTouchIdReady(helperPath)) {
-			return Promise.resolve({ status: "not-installed" });
-		}
-		command = foregroundOnly ? foregroundHelperPath(helperPath) : helperPath;
+		command = helperPath;
 		args = foregroundOnly ? ["--foreground-only", "--reason", reason] : ["--reason", reason];
 	}
 
 	return new Promise((resolve) => {
-		execFile(command, args, { timeout: AUTH_TIMEOUT_MS, windowsHide: true, signal }, (error, stdout, stderr) => {
+		execFile(command, args, { timeout: AUTH_TIMEOUT_MS, windowsHide: true, signal }, (error, stdout) => {
 			if (signal?.aborted) resolve({ status: "backgrounded" });
-			else resolve(parseHelperOutput(error, stdout ?? "", stderr ?? "", methodName));
+			else resolve(parseHelperOutput(error, stdout ?? "", methodName));
 		});
 	});
 }
 
 const BUILD_TIMEOUT_MS = 120_000;
 
-/** Absolute path to the plugin's `native/` folder, or null off the local filesystem. */
-export function getNativeDir(vault: Vault, pluginDir: string): string | null {
-	const adapter = vault.adapter;
-	if (!(adapter instanceof FileSystemAdapter)) return null;
-	return path.join(adapter.getFullPath(pluginDir), "native");
-}
-
-/**
- * Writes the helper sources into the plugin's `native/` folder if they aren't
- * already there. Installing from the community directory only delivers
- * main.js, manifest.json and styles.css, so the sources are bundled into
- * main.js as text and materialized here instead of being assumed on disk.
- */
-function writeHelperSources(nativeDir: string): void {
-	fs.mkdirSync(nativeDir, { recursive: true });
-	const files: Array<[string, string]> = [
-		["TouchIDAuth.swift", touchIdSource],
-		["WindowsHelloAuth.ps1", windowsHelloSource],
-	];
-	for (const [name, contents] of files) {
-		const target = path.join(nativeDir, name);
-		// Rewrite only when missing or changed, so a user's local edits to a
-		// current-version source aren't clobbered on every launch.
-		if (!fs.existsSync(target) || fs.readFileSync(target, "utf8") !== contents) {
-			fs.writeFileSync(target, contents, "utf8");
-		}
+async function validTouchIdHelper(executable: string): Promise<boolean> {
+	try {
+		if (!fs.lstatSync(executable).isFile()) return false;
+		fs.accessSync(executable, fs.constants.X_OK);
+	} catch {
+		return false;
 	}
+	const check = await execFileAsync("/usr/bin/codesign", [
+		"--verify", "--strict", "-R=identifier \"Obsidian\"", executable,
+	], { timeout: 10_000 });
+	return !check.error;
 }
 
 function execFileAsync(
 	command: string,
 	args: string[],
-	options: { cwd?: string; timeout?: number }
-): Promise<{ error: ExecFileException | null; stdout: string; stderr: string }> {
+	options: { cwd?: string; timeout: number }
+): Promise<{ error: ExecFileException | null }> {
 	return new Promise((resolve) => {
-		execFile(command, args, { ...options, windowsHide: true }, (error, stdout, stderr) => {
-			resolve({ error, stdout: stdout ?? "", stderr: stderr ?? "" });
-		});
+		execFile(command, args, { ...options, windowsHide: true }, (error) => resolve({ error }));
 	});
 }
 
-/**
- * Prepares this platform's biometric helper so the user doesn't have to run
- * anything in a terminal:
- *  - Windows: writes WindowsHelloAuth.ps1; nothing to compile.
- *  - macOS: writes TouchIDAuth.swift, then compiles and ad-hoc signs it into
- *    a binary named "Obsidian" (macOS shows the calling process's name in the
- *    Touch ID dialog). Requires the Xcode Command Line Tools for swiftc.
- * Safe to call on every launch: it returns "ready" immediately once the
- * helper is in place.
- */
 export async function ensureNativeHelper(
 	nativeDir: string | null,
 	helperPath: string | null,
@@ -250,44 +201,30 @@ export async function ensureNativeHelper(
 ): Promise<HelperSetupResult> {
 	const platform = getBiometricPlatform();
 	if (!platform) {
-		return {
-			status: "unsupported",
-			message: "Biometric unlock is only supported on macOS and Windows.",
-		};
+		return { status: "unsupported", message: "Biometric unlock is only supported on macOS and Windows." };
 	}
 	if (!nativeDir || !helperPath) {
-		return {
-			status: "unsupported",
-			message: "This vault isn't stored on the local filesystem, so the helper can't be installed.",
-		};
+		return { status: "failed", message: "This vault isn't stored on the local filesystem." };
 	}
 
 	try {
-		writeHelperSources(nativeDir);
-	} catch (err) {
-		return {
-			status: "failed",
-			message: `Couldn't write the helper into the plugin folder: ${errorMessage(err)}`,
-		};
+		fs.mkdirSync(nativeDir, { recursive: true, mode: 0o700 });
+		if (platform === "windows-hello") {
+			if (!fs.existsSync(helperPath) || fs.readFileSync(helperPath, "utf8") !== windowsHelloSource) {
+				fs.writeFileSync(helperPath, windowsHelloSource);
+			}
+			return { status: "ready" };
+		}
+		if (!options.force && await validTouchIdHelper(helperPath)) return { status: "ready" };
+		return await compileTouchIdHelper(nativeDir, helperPath);
+	} catch {
+		return { status: "failed", message: "Couldn’t install the biometric helper. Check folder permissions." };
 	}
-
-	// Windows Hello runs the script directly — writing it is all that's needed.
-	if (platform === "windows-hello") {
-		return fs.existsSync(helperPath)
-			? { status: "ready" }
-			: { status: "failed", message: "The Windows Hello helper script could not be created." };
-	}
-
-	if (!options.force && fs.existsSync(helperPath) && isForegroundTouchIdReady(helperPath)) {
-		return { status: "ready" };
-	}
-	return compileTouchIdHelper(nativeDir, helperPath);
 }
 
-/** Compiles and ad-hoc signs the macOS Touch ID helper. */
 async function compileTouchIdHelper(nativeDir: string, helperPath: string): Promise<HelperSetupResult> {
 	const which = await execFileAsync("/usr/bin/which", ["swiftc"], { timeout: 15_000 });
-	if (which.error || !which.stdout.trim()) {
+	if (which.error) {
 		return {
 			status: "failed",
 			message:
@@ -308,32 +245,21 @@ async function compileTouchIdHelper(nativeDir: string, helperPath: string): Prom
 		if (compile.error) {
 			return {
 				status: "failed",
-				message: `Compiling the Touch ID helper failed: ${compile.stderr.trim() || errorMessage(compile.error)}`,
+				message: "Couldn’t build the Touch ID helper. Check the Xcode Command Line Tools and rebuild it in settings.",
 			};
 		}
 
-		const sign = await execFileAsync("codesign", ["--force", "--identifier", "Obsidian", "--sign", "-", executable], {
-			cwd: buildDir, timeout: BUILD_TIMEOUT_MS,
-		});
-		if (sign.error) {
-			return {
-				status: "failed",
-				message: `Signing the Touch ID helper failed: ${sign.stderr.trim() || errorMessage(sign.error)}`,
-			};
+		const sign = await execFileAsync("/usr/bin/codesign", [
+			"--force", "--identifier", "Obsidian", "--sign", "-", executable,
+		], { cwd: buildDir, timeout: BUILD_TIMEOUT_MS });
+		fs.chmodSync(stagedHelper, 0o700);
+		if (sign.error || !(await validTouchIdHelper(stagedHelper))) {
+			return { status: "failed", message: "macOS couldn’t verify the Touch ID helper. Rebuild it in settings." };
 		}
 
-		// Publish complete, signed binaries by rename. A failed build leaves the
-		// existing manual helper usable and the next launch retries the upgrade.
-		const foregroundHelper = foregroundHelperPath(helperPath);
-		fs.mkdirSync(path.dirname(foregroundHelper), { recursive: true });
-		fs.chmodSync(stagedHelper, 0o755);
-		const manualHelper = path.join(buildDir, "manual");
-		fs.copyFileSync(stagedHelper, manualHelper);
-		fs.renameSync(manualHelper, helperPath);
-		fs.renameSync(stagedHelper, foregroundHelper);
+		// A failed build leaves the last verified executable intact.
+		fs.renameSync(stagedHelper, helperPath);
 		return { status: "ready" };
-	} catch (err) {
-		return { status: "failed", message: `Couldn't install the Touch ID helper: ${errorMessage(err)}` };
 	} finally {
 		if (buildDir) {
 			// Cleanup must not turn a completed setup into a rejected startup.
@@ -342,9 +268,4 @@ async function compileTouchIdHelper(nativeDir: string, helperPath: string): Prom
 			});
 		}
 	}
-}
-
-function errorMessage(err: unknown): string {
-	if (err instanceof Error) return err.message;
-	return String(err);
 }

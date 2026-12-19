@@ -2,9 +2,8 @@ import { setIcon } from "obsidian";
 import type TouchIDLockPlugin from "./main";
 import { getBiometricPlatform, isBiometricPlatformSupported } from "./nativeAuth";
 
-// Allow a quick pass through this window during an app switch to settle.
-const RETURN_PROMPT_DELAY_MS = 200;
-const MAX_FOCUS_RETRIES = 3;
+// Only wait when the vault window, renderer and macOS disagree about focus.
+const FOCUS_RETRY_DELAYS_MS = [35, 75, 150, 300, 500];
 
 export class LockScreen {
 	private readonly plugin: TouchIDLockPlugin;
@@ -116,7 +115,7 @@ export class LockScreen {
 		document.addEventListener("mousedown", this.blockOutsideInput, true);
 
 		this.promptOnReturn = promptWhenFocused || !this.isForeground();
-		this.focusRetries = MAX_FOCUS_RETRIES;
+		this.focusRetries = 0;
 		this.focusUnlockControl();
 		if (this.promptOnReturn && this.plugin.isVaultWindowFocused) this.scheduleReturnPrompt();
 	}
@@ -132,17 +131,21 @@ export class LockScreen {
 		if (otherBrowserWindowFocused) this.biometricRequest?.abort();
 		if (!this.busy || otherBrowserWindowFocused) {
 			this.promptOnReturn = true;
-			this.focusRetries = MAX_FOCUS_RETRIES;
+			this.focusRetries = 0;
 		}
 	}
 
 	onWindowFocus(): void {
 		if (!this.overlayEl) return;
 		this.focusUnlockControl();
-		if (!this.busy) this.scheduleReturnPrompt();
+		if (!this.busy && this.promptOnReturn) {
+			// A real focus/visibility event supersedes any delayed retry.
+			this.cancelReturnTimer();
+			this.scheduleReturnPrompt();
+		}
 	}
 
-	private scheduleReturnPrompt(): void {
+	private scheduleReturnPrompt(delayMs = 0): void {
 		if (!this.promptOnReturn || this.returnTimer !== null || getBiometricPlatform() !== "touchid") return;
 		this.returnTimer = window.setTimeout(() => {
 			this.returnTimer = null;
@@ -152,15 +155,14 @@ export class LockScreen {
 			} else if (this.plugin.isForegroundTouchIdReady) {
 				void this.attemptBiometric(true);
 			}
-		}, RETURN_PROMPT_DELAY_MS);
+		}, delayMs);
 	}
 
 	private retryWhenFocusSettles(): void {
 		// URI opens can bring the BrowserWindow forward before the renderer and
 		// macOS agree on focus. A bounded retry keeps a stale signal quiet.
-		if (this.focusRetries > 0) {
-			this.focusRetries--;
-			this.scheduleReturnPrompt();
+		if (this.focusRetries < FOCUS_RETRY_DELAYS_MS.length) {
+			this.scheduleReturnPrompt(FOCUS_RETRY_DELAYS_MS[this.focusRetries++]);
 		}
 	}
 
@@ -246,7 +248,7 @@ export class LockScreen {
 		);
 	}
 
-	private async attemptBiometric(foregroundOnly = this.plugin.isForegroundTouchIdReady): Promise<void> {
+	private async attemptBiometric(foregroundOnly = getBiometricPlatform() === "touchid"): Promise<void> {
 		const overlay = this.overlayEl;
 		if (!overlay || this.busy || !this.isForeground()) return;
 		const request = foregroundOnly ? new AbortController() : null;

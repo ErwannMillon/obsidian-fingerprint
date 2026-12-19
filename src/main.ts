@@ -12,11 +12,10 @@ import { verifyEncryptedVerifier, verifyPassword } from "./crypto";
 import {
 	ensureNativeHelper,
 	getBiometricMethodName,
+	getBiometricPlatform,
 	getNativeDir,
 	getNativeHelperPath,
 	isBiometricPlatformSupported,
-	isNativeHelperInstalled,
-	isForegroundTouchIdReady,
 	runBiometricAuth,
 	type BiometricResult,
 	type HelperSetupResult,
@@ -49,6 +48,7 @@ export default class TouchIDLockPlugin extends Plugin {
 	private noteGuard!: NoteGuard;
 	private nativeHelperPath: string | null = null;
 	private nativeDir: string | null = null;
+	private nativeHelperReady = false;
 	/** Why the last helper setup attempt failed, so the lock screen can explain. */
 	helperSetupError: string | null = null;
 	private locked = false;
@@ -64,8 +64,8 @@ export default class TouchIDLockPlugin extends Plugin {
 		await this.loadSettings();
 
 		const pluginDir = this.manifest.dir ?? "";
-		this.nativeHelperPath = getNativeHelperPath(this.app.vault, pluginDir);
 		this.nativeDir = getNativeDir(this.app.vault, pluginDir);
+		this.nativeHelperPath = getNativeHelperPath(this.nativeDir);
 		this.lockScreen = new LockScreen(this);
 		this.noteGuard = new NoteGuard(this);
 
@@ -150,11 +150,8 @@ export default class TouchIDLockPlugin extends Plugin {
 	/** Installs (and on macOS compiles) this platform's biometric helper. */
 	async setUpNativeHelper(options: { force?: boolean } = {}): Promise<HelperSetupResult> {
 		const result = await ensureNativeHelper(this.nativeDir, this.nativeHelperPath, options);
-		if (result.status === "ready") {
-			this.helperSetupError = null;
-		} else if (result.status === "failed") {
-			this.helperSetupError = result.message;
-		}
+		this.nativeHelperReady = result.status === "ready";
+		this.helperSetupError = result.status === "failed" ? result.message : null;
 		return result;
 	}
 
@@ -194,12 +191,8 @@ export default class TouchIDLockPlugin extends Plugin {
 		this.noteGuard.refresh();
 	}
 
-	get isNativeHelperReady(): boolean {
-		return isNativeHelperInstalled(this.nativeHelperPath);
-	}
-
 	get isForegroundTouchIdReady(): boolean {
-		return isForegroundTouchIdReady(this.nativeHelperPath);
+		return getBiometricPlatform() === "touchid" && this.nativeHelperReady;
 	}
 
 	onunload(): void {
@@ -253,7 +246,7 @@ export default class TouchIDLockPlugin extends Plugin {
 	private hasUsableUnlockMethod(): boolean {
 		if (this.settings.passwordFallbackEnabled && this.hasFallbackPassword) return true;
 		if (this.settings.securityKeyEnabled && this.settings.securityKeys.length > 0) return true;
-		return isBiometricPlatformSupported() && this.isNativeHelperReady;
+		return this.nativeHelperReady;
 	}
 
 	get hasFallbackPassword(): boolean {
@@ -288,10 +281,21 @@ export default class TouchIDLockPlugin extends Plugin {
 					"On this platform, use a security key or the password fallback.",
 			};
 		}
-		if (!this.nativeHelperPath) {
-			return { status: "not-installed" };
-		}
-		return runBiometricAuth(this.nativeHelperPath, this.settings.touchIdReason, foregroundOnly, signal);
+		const helper = this.nativeHelperPath;
+		if (!helper) return { status: "not-installed" };
+
+		const authenticate = () => runBiometricAuth(helper, this.settings.touchIdReason, foregroundOnly, signal);
+		const result: BiometricResult = this.nativeHelperReady ? await authenticate() : { status: "not-installed" };
+		const needsRepair = result.status === "not-installed" || (result.status === "failed" && result.repairable);
+		if (!needsRepair || !foregroundOnly || getBiometricPlatform() !== "touchid") return result;
+
+		// Repair a missing or rejected executable once. A cancelled or unsuccessful
+		// fingerprint scan is a completed request and never reaches this path.
+		if (signal?.aborted) return { status: "backgrounded" };
+		const setup = await this.setUpNativeHelper({ force: true });
+		if (signal?.aborted || document.hidden || !this.isVaultWindowFocused) return { status: "backgrounded" };
+		if (setup.status !== "ready") return { status: "not-installed" };
+		return authenticate();
 	}
 
 	async runSecurityKeyAuth(): Promise<SecurityKeyResult> {

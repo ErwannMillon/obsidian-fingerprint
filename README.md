@@ -12,13 +12,13 @@ plugin, this only hides the UI — your notes on disk are untouched. If you
 also want encryption at rest, pair this with FileVault/BitLocker or an
 encrypted disk image (see the "alternatives" note at the end).
 
-**How the biometric prompt actually gets called:** Obsidian plugins can't
-call the OS biometric APIs directly — those are native APIs. So the plugin
-shells out to a tiny per-platform helper in its `native/` folder:
+Fingerprint Lock uses a small helper to request biometric authentication.
 
-- **macOS** — a Swift command-line helper (`native/TouchIDAuth.swift`) that
-  talks to the LocalAuthentication framework. The plugin compiles and signs
-  it for you on first load; nothing to do by hand.
+- **macOS** — The plugin compiles and signs `native/TouchIDAuth.swift` in
+  `~/Library/Application Support/obsidian/fingerprint-lock/` on each Mac.
+  It verifies the executable on startup and keeps it local even when your
+  vault syncs through iCloud. If macOS rejects the executable during unlock,
+  the plugin rebuilds it once and retries while the vault is in front.
 - **Windows** — a PowerShell script (`native/WindowsHelloAuth.ps1`) that
   calls the WinRT `UserConsentVerifier` API. **Nothing to build or
   install** — Windows PowerShell 5.1 ships with every Windows 10/11 machine.
@@ -36,11 +36,8 @@ the scan and the helper only relays a yes/no answer.
 Obsidian: **Settings → Community plugins** → turn off "Restricted mode" →
 **Browse** → search for *Fingerprint Lock* → **Install**, then **Enable**.
 
-That's the whole install. There is **nothing to build and no terminal step**:
-the first time the plugin loads it writes its native helper into the plugin
-folder and, on macOS, compiles and signs it for you, then offers to set a
-fallback password. Installing this way also means Obsidian keeps the plugin
-updated for you.
+On first launch, the plugin installs its helper and offers to set a fallback
+password. Installing through the directory enables Obsidian's plugin updates.
 
 On macOS the automatic build needs the Xcode Command Line Tools (most
 developer Macs already have them). If they're missing, the plugin says so and
@@ -72,10 +69,9 @@ so you can verify they were built from this repository:
 gh attestation verify main.js -R alexpazzy/obsidian-fingerprint
 ```
 
-### Building the native helper yourself (optional)
+### Testing the native helper separately
 
-The plugin does this for you. If you'd rather do it by hand — say you cloned
-the repo, or you edited `TouchIDAuth.swift` — the script is still there:
+To test the Swift source from a development checkout, build a standalone copy.
 
 ```bash
 cd native

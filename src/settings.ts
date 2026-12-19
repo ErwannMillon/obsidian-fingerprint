@@ -110,10 +110,8 @@ const PER_NOTE_CAVEAT =
 	"protect them from someone with access to the files.";
 
 const TOUCH_ID_HELPER_INFO =
-	"This plugin shells out to a small, signed helper binary at native/Obsidian inside the " +
-	"plugin folder, which calls macOS's LocalAuthentication framework. The plugin builds and " +
-	"signs it for you on first load. Your fingerprint data never leaves the Secure Enclave and " +
-	"is never seen by this plugin or Obsidian.";
+	"Fingerprint Lock builds a signed helper in this Mac’s Application Support folder and " +
+	"verifies it on startup. macOS handles the fingerprint scan and returns the result to Obsidian.";
 
 const WINDOWS_HELLO_HELPER_INFO =
 	"This plugin runs a small PowerShell script at native/WindowsHelloAuth.ps1 inside the " +
@@ -314,7 +312,7 @@ export class TouchIDLockSettingTab extends PluginSettingTab {
 					new Notice(
 						getBiometricPlatform() === "windows-hello"
 							? "Helper script native/WindowsHelloAuth.ps1 not found — reinstall the plugin."
-							: "Native helper not found. Build it with native/build.sh — see the plugin README.",
+							: "Touch ID helper missing. Choose Rebuild helper in Fingerprint Lock settings.",
 						8000
 					);
 				} else if (result.status === "unavailable") {
